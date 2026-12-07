@@ -47,6 +47,13 @@ ENTRY_CHECKSUM = 7101
 ENTRY_SHA256 = "34a85c3f8a4a96de318733c4d824f0988811809b31712d8d89b3b45de4c3c3e4"
 ENTRY_OPENER = "You have arrived at your destination."
 ENTRY_CLOSER = "like I meant it."
+def ranking_key(total, laugh, text, position):
+    # Higher weighted total wins; ties break on the laugh mark, then
+    # on the shorter line (a GPS line lands faster when it is tight),
+    # then on the earlier draft, so the choice is fully determined.
+    return (total, laugh, -len(text), -position)
+
+
 def grade(draft):
     lowered = draft["text"].lower()
     hits = sum(1 for phrase in WORN_OUT if phrase in lowered)
@@ -54,19 +61,33 @@ def grade(draft):
     marks["laugh"] = max(0, marks["laugh"] - hits)
     total = sum(SCORECARD[key] * marks[key] for key in SCORECARD)
     return total, marks["laugh"]
-def choose(drafts):
+
+
+def validate_drafts(drafts):
+    # Every draft must carry a mark for each scorecard test, each
+    # mark in range, and no two drafts may share a text: a missing
+    # mark or a duplicate would make the choice silently arbitrary.
     seen = set()
-    for draft in drafts:
+    for index, draft in enumerate(drafts):
+        if set(draft["marks"]) != set(SCORECARD):
+            raise ValueError(f"draft {index + 1} is missing a scorecard mark")
+        for key, mark in draft["marks"].items():
+            if not 0 <= mark <= 5:
+                raise ValueError(f"draft {index + 1} mark {key}={mark} is out of range")
         if draft["text"] in seen:
             raise ValueError("two drafts share one text; the choice would be arbitrary")
         seen.add(draft["text"])
+
+
+def choose(drafts):
+    validate_drafts(drafts)
     champion = None
     champion_key = None
     champion_total = 0
     champion_position = 0
     for position, draft in enumerate(drafts):
         total, laugh = grade(draft)
-        key = (total, laugh, -len(draft["text"]), -position)
+        key = ranking_key(total, laugh, draft["text"], position)
         if champion_key is None or key > champion_key:
             champion = draft
             champion_key = key
@@ -101,9 +122,27 @@ def guard(line):
         problems.append("entry spans more than one line")
     if re.search(r"\s{2,}", line):
         problems.append("double spacing inside the entry")
-    if "recalculat" in line.lower():
-        problems.append("entry uses the banned recalculating gag")
+    lowered = line.lower()
+    for phrase in WORN_OUT:
+        if phrase in lowered:
+            problems.append(f"entry uses the worn-out phrase {phrase!r}")
     return problems
+
+
+def fingerprint_ok(line):
+    # The polished line must match its recorded fingerprint before
+    # anything is written: checking only after the write lets a bad
+    # line reach the file and get caught one step too late.
+    encoded = line.encode("utf-8")
+    checks = [
+        (len(line) == ENTRY_CHARS, f"entry is {len(line)} characters, expected {ENTRY_CHARS}"),
+        (len(encoded) == ENTRY_BYTES, f"entry is {len(encoded)} bytes, expected {ENTRY_BYTES}"),
+        (sum(encoded) % 7919 == ENTRY_CHECKSUM, "entry checksum moved"),
+        (hashlib.sha256(encoded).hexdigest() == ENTRY_SHA256, "entry sha256 does not match the polished line"),
+        (line.startswith(ENTRY_OPENER), "entry lost its opening"),
+        (line.endswith(ENTRY_CLOSER), "entry lost its closing"),
+    ]
+    return [message for passed, message in checks if not passed]
 def confirm(path, line):
     raw = Path(path).read_bytes()
     if len(raw) != ENTRY_BYTES:
@@ -126,7 +165,7 @@ def confirm(path, line):
 def main():
     winner, position, total = choose(DRAFTS)
     line = polish(winner["text"])
-    problems = guard(line)
+    problems = guard(line) + fingerprint_ok(line)
     if problems:
         print(f"self-check failed: {'; '.join(problems)}", file=sys.stderr)
         return False
